@@ -265,6 +265,10 @@ Suggested runbook: presidio-down
 
 **Langfuse was planned and left out.** Langfuse v3 needs ClickHouse, Redis and object storage. That is about 3 GB more memory on a 16 GB laptop that already runs the GPU model, Presidio and the gateway. Per-request traces would also be a second store of prompts, a new place for personal data, which the platform was built to avoid. Prometheus already answers the questions Langfuse was meant for, per team: latency, tokens, spend and guardrail runs, all as aggregates without content. On a server, Langfuse could be added as a LiteLLM callback with `turn_off_message_logging: true`.
 
+## Live demo
+
+A 10-minute script with one command per step: masking, bypass attempts, prompt injection, an outage the health check misses, the agent's diagnosis and recovery. See [docs/demo.md](docs/demo.md) and `uv run scripts/demo.py check`.
+
 ## Roadmap
 
 - [x] **Phase 1: Secure gateway.** Local models, virtual keys, model-level access control, rate limits and budgets, input and output PII masking that fails closed, pinned images, automated checks.
