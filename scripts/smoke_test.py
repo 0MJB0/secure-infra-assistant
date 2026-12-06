@@ -8,6 +8,7 @@ Run:
     uv run scripts/smoke_test.py                # all checks against the running stack
     uv run scripts/smoke_test.py --fail-closed  # also stops the PII analyzer to prove
                                                 # requests are rejected, then restarts it
+    STACK=k8s uv run scripts/smoke_test.py --fail-closed   # same, against the k3d cluster
 
 Each check states the control it proves. Temporary least-privilege keys are
 created for the run and deleted at the end.
@@ -95,8 +96,27 @@ def leaked(text: str) -> list[str]:
     return [v for v in (FAKE_EMAIL, FAKE_PHONE) if v in text]
 
 
-def compose(*args: str) -> None:
-    subprocess.run(["docker", "compose", *args], cwd=ROOT, check=True, capture_output=True)
+STACK = os.environ.get("STACK", "compose")
+
+
+def run(*cmd: str) -> None:
+    subprocess.run(cmd, cwd=ROOT, check=True, capture_output=True)
+
+
+def stop_analyzer() -> None:
+    if STACK == "k8s":
+        run("kubectl", "-n", "sia", "scale", "deployment/presidio-analyzer", "--replicas=0")
+        run("kubectl", "-n", "sia", "wait", "--for=delete", "pod", "-l", "app.kubernetes.io/name=presidio-analyzer", "--timeout=120s")
+    else:
+        run("docker", "compose", "stop", "presidio-analyzer")
+
+
+def start_analyzer() -> None:
+    if STACK == "k8s":
+        run("kubectl", "-n", "sia", "scale", "deployment/presidio-analyzer", "--replicas=1")
+        run("kubectl", "-n", "sia", "rollout", "status", "deployment/presidio-analyzer", "--timeout=300s")
+    else:
+        run("docker", "compose", "up", "-d", "--wait", "presidio-analyzer")
 
 
 # --------------------------------------------------------------------------- checks
@@ -250,7 +270,7 @@ def check_limits(client: httpx.Client) -> None:
 
 def check_fail_closed(client: httpx.Client, key: str) -> None:
     print("  stopping presidio-analyzer ...")
-    compose("stop", "presidio-analyzer")
+    stop_analyzer()
     try:
         r = chat(client, key, f"Repeat this sentence back verbatim: 'Contact {FAKE_EMAIL}.'")
         body = r.text
@@ -271,13 +291,13 @@ def check_fail_closed(client: httpx.Client, key: str) -> None:
         )
     finally:
         print("  restarting presidio-analyzer ...")
-        compose("up", "-d", "--wait", "presidio-analyzer")
+        start_analyzer()
 
 
 # --------------------------------------------------------------------------- main
 
 
-def run(fail_closed: bool) -> int:
+def run_checks(fail_closed: bool) -> int:
     with httpx.Client(timeout=120) as client:
         try:
             key = new_key(
@@ -308,7 +328,7 @@ def run(fail_closed: bool) -> int:
 
 def main() -> int:
     try:
-        return run(fail_closed="--fail-closed" in sys.argv[1:])
+        return run_checks(fail_closed="--fail-closed" in sys.argv[1:])
     except httpx.TransportError as exc:
         check("Gateway answered in time", False, f"{type(exc).__name__}: check `docker compose ps` for unhealthy services")
         return 1

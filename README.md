@@ -2,7 +2,7 @@
 
 A self-hosted LLM platform that an infrastructure team could actually adopt: local models behind a gateway that enforces authentication, per-team access, rate limits and PII masking, with an agent that helps operators while staying read-only by default.
 
-> **Status:** Phase 1 (secure gateway) and Phase 2 (infra agent) are complete and tested. See [Roadmap](#roadmap).
+> **Status:** Phases 1–3 (secure gateway, infra agent, Kubernetes) are complete and tested. See [Roadmap](#roadmap).
 
 ## Architecture
 
@@ -124,13 +124,62 @@ The model only chooses among named tools. What happens is decided by code in [`a
 
 Why not mount the Docker socket read-only? The Docker API has no read-only mode, and the socket gives full control of the host whatever the mount flag says. The allowlist is the real boundary.
 
-Runbooks live in [`agent/runbooks/`](agent/runbooks/). The agent finds them with keyword search. Phase 3 replaces the Docker backend with a Kubernetes one behind the same tool interface.
+Runbooks live in [`agent/runbooks/`](agent/runbooks/). The agent finds them with keyword search. The same tools run against Docker Compose or Kubernetes (`--backend k8s`, see below).
+
+## Kubernetes (Phase 3)
+
+The same platform on a local [k3d](https://k3d.io) cluster, from one Helm chart ([`deploy/helm/secure-infra-assistant`](deploy/helm/secure-infra-assistant)). Ollama stays on the host for the GPU; pods reach it through `host.k3d.internal`.
+
+```bash
+docker compose stop                    # free port 4000 and memory; compose and k8s can't run side by side
+bash deploy/up.sh                      # cluster, namespace, secret, chart, agent identity (~4 min first time)
+uv run scripts/k8s_test.py --self-heal                 # 16 cluster checks
+STACK=k8s uv run scripts/smoke_test.py --fail-closed   # the same 15 gateway checks, against the cluster
+AGENT_BACKEND=k8s uv run agent/infra_agent.py "Every request returns HTTP 500"
+```
+
+Requirements on top of the quick start: [k3d](https://k3d.io), `kubectl`, [Helm](https://helm.sh).
+
+```
+                 127.0.0.1:4000                       namespace sia (Pod Security: restricted, default deny)
+ clients ─────────────▶ ┌──────────┐  :5432  ┌──────────┐
+                        │ litellm  │────────▶│ postgres │   accepts only litellm, reaches nothing
+                        │          │  :3000  ┌──────────┴─────────┐
+                        │          │────────▶│ presidio ×2        │   accepts only litellm, reaches nothing
+                        └────┬─────┘         └────────────────────┘
+                             │ :11434, one IP, nothing else outside the cluster
+                             ▼
+                     Ollama on the host (GPU)
+
+ infra agent (host) ── kubectl as ServiceAccount infra-agent (RBAC, 8 h token) ──▶ API server 127.0.0.1:6550
+```
+
+### Controls
+
+| Control | How | Verified by (`k8s_test.py`) |
+|---|---|---|
+| Network isolation | `NetworkPolicy`: default deny in and out; Postgres and Presidio accept only the gateway; the gateway reaches only them, DNS, and Ollama's IP and port | A probe pod outside the namespace reaches the gateway but not Postgres or Presidio; the gateway cannot reach the internet; Presidio cannot reach the internet or the database |
+| Agent least privilege | `infra-agent` ServiceAccount: read pods, logs, workloads, events; delete pods (that is how it restarts). Enforced by the API server, so it holds even if the agent's code changes | `kubectl auth can-i` and the agent's real token: secrets, config maps, exec, creating pods, patching or deleting workloads, and anything outside the namespace are all refused |
+| No privileged pods | Namespace enforces the `restricted` Pod Security Standard. Every container runs as non-root, drops all capabilities, no privilege escalation, seccomp `RuntimeDefault` | A privileged pod is rejected by the API server |
+| Self-healing | Liveness probes; startup probes hold them off during slow starts | A frozen Presidio worker (the deadlock seen in Phase 2) is restarted by Kubernetes |
+| Supply chain | Every image, init containers included, pinned by digest; containerd verifies layers against it on pull | Every pod's image has `@sha256:` |
+| Secrets | Created by `deploy/up.sh` from `.env`, three keys only; nothing secret in Helm values or the chart. Service account tokens are not mounted into pods | — |
+| Local only | k3d's API server binds to `0.0.0.0` by default; here it and the gateway bind to `127.0.0.1` | — |
+| One gateway config | The chart reads `litellm/config.yaml` with `--set-file`; a config checksum annotation rolls the pod on change | — |
+
+### What went wrong on the way
+
+- **A liveness probe corrupted the database.** LiteLLM runs about 265 migrations on first start. The liveness probe killed it at 60 s, mid-migration. Prisma then refused every later start ("failed migration, cannot verify"). Restarts cannot fix that state. Fix: a `startupProbe` that holds liveness off for up to 10 minutes.
+- **A test passed for the wrong reason, then failed for the wrong reason.** The network test first counted only timeouts as "blocked". kube-router *rejects* blocked connections (`curl` exit 7). The test now accepts both and has a positive control: the same probe must reach the gateway, or the result means nothing.
+- **Signals to PID 1 are ignored.** The self-heal test first froze PID 1, which a container's init ignores from inside, and which is not the process serving requests anyway. Freezing the gunicorn worker reproduces the real hang.
+- **Image import lost the digests.** `k3d image import` from Docker Desktop's containerd store kept neither the index digest nor, at first, the images. The cluster pulls by digest from the registries instead, which also means containerd verifies them.
+- **The egress policy is visible in the logs.** LiteLLM tries to download a price list from GitHub at startup; it is blocked, so the chart tells it to use the bundled copy.
 
 ## Roadmap
 
 - [x] **Phase 1: Secure gateway.** Local models, virtual keys, model-level access control, rate limits and budgets, input and output PII masking that fails closed, pinned images, automated checks.
 - [x] **Phase 2: Infra agent.** Tool-using on-call agent: reads service state and logs, finds the runbook, proposes steps. Allowlisted read-only tools, human approval for changes, untrusted tool output, audit log, degraded mode without a model.
-- [ ] **Phase 3: Kubernetes.** Run the gateway, Presidio, Postgres and the agent on a local k3d cluster with manifests and a Helm chart. `NetworkPolicy` so that only the gateway can reach Postgres and Presidio. The agent gets a read-only `ServiceAccount` (RBAC). Ollama stays on the host: GPU passthrough into k3d on Windows is not practical on this hardware.
+- [x] **Phase 3: Kubernetes.** Helm chart on k3d: default-deny `NetworkPolicy`, `restricted` Pod Security, least-privilege RBAC identity for the agent, probes that self-heal, digest-pinned images. Ollama stays on the host: GPU passthrough into k3d on Windows is not practical on this hardware.
 - [ ] **Phase 4: Red teaming and governance.** Prompt-injection and jailbreak tests with promptfoo or garak in CI. OWASP LLM Top 10 mapping. EU AI Act risk classification and a short DPIA.
 - [ ] **Phase 5: Observability.** Langfuse traces for latency, token use and guardrail hits per team. Alerting that probes real requests (the gateway's own health check misses guardrail outages), and an agent tool that summarises active alerts.
 
@@ -148,4 +197,7 @@ Built and tested on a laptop RTX 3050 (4 GB VRAM, 16 GB RAM). `qwen3:4b-instruct
 - `presidio-anonymizer` once hung on restart (gunicorn worker deadlocked at boot, upstream). Docker does not restart unhealthy containers on its own; the agent detects it and proposes a restart.
 - Presidio is configured for English. Estonian personal codes (*isikukood*) and other Estonian identifiers need a custom recognizer.
 - Masking is pattern- and NER-based: it reduces risk, it does not guarantee that no personal data gets through.
-- Single-node setup. No TLS between services, because everything runs on one host's loopback network.
+- Single-node setup. No TLS between services: on compose they share one host's loopback network, on k3d one node. A multi-node cluster would need mTLS (a service mesh) on top of the network policies.
+- k3d/k3s stores Kubernetes Secrets unencrypted in its datastore by default. k3s supports `--secrets-encryption`; it is not enabled here.
+- The agent's Kubernetes token lives in a local file (`deploy/.kube/`, git-ignored) for 8 hours. Anyone with access to the user's account can use it within those limits.
+- Containers do not use a read-only root filesystem: LiteLLM writes Prisma files at startup. This is the main gap to the `restricted` profile's spirit, though not its letter.

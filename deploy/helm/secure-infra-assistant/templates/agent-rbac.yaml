@@ -1,0 +1,40 @@
+# The infra agent's identity. The API server enforces these rules, so they
+# hold even if the agent's own code (and its tool allowlist) is changed.
+#
+# Read: workloads, pods, logs, events. Act: delete a pod, which is how the
+# agent restarts a service (its controller recreates it). It cannot read
+# secrets or config maps, exec into pods, or change any spec (image, env,
+# replicas), and it has no rights outside this namespace.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Values.agent.serviceAccount }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: infra-agent
+rules:
+  - apiGroups: [""]
+    resources: [pods, pods/log, services, events]
+    verbs: [get, list, watch]
+  - apiGroups: ["apps"]
+    resources: [deployments, statefulsets, replicasets]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: infra-agent
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.agent.serviceAccount }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: infra-agent

@@ -1,0 +1,80 @@
+# Zero trust inside the namespace: nothing talks to anything unless allowed
+# below. Postgres and Presidio accept only the gateway and reach nothing; the
+# gateway reaches only its dependencies and the model server on the host.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-from-gateway-only
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: postgres}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: litellm}
+      ports:
+        - {protocol: TCP, port: 5432}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: presidio-from-gateway-only
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: app.kubernetes.io/name, operator: In, values: [presidio-analyzer, presidio-anonymizer]}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: litellm}
+      ports:
+        - {protocol: TCP, port: 3000}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: litellm}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # Clients arrive through the service load balancer, from outside the namespace.
+    - ports:
+        - {protocol: TCP, port: {{ .Values.gateway.port }}}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: postgres}
+      ports:
+        - {protocol: TCP, port: 5432}
+    - to:
+        - podSelector:
+            matchExpressions:
+              - {key: app.kubernetes.io/name, operator: In, values: [presidio-analyzer, presidio-anonymizer]}
+      ports:
+        - {protocol: TCP, port: 3000}
+    # The model server on the host, and nothing else outside the cluster.
+    - to:
+        - ipBlock: {cidr: {{ .Values.ollama.ip }}}
+      ports:
+        - {protocol: TCP, port: {{ .Values.ollama.port }}}
+    # DNS, to resolve service names and host.k3d.internal.
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}

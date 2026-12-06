@@ -1,0 +1,53 @@
+{{- range $name, $key := dict "presidio-analyzer" "presidioAnalyzer" "presidio-anonymizer" "presidioAnonymizer" }}
+{{- $ctx := dict "name" $name }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels: {{- include "sia.labels" $ctx | nindent 4 }}
+spec:
+  selector: {{- include "sia.selector" $ctx | nindent 4 }}
+  ports:
+    - {name: http, port: 3000}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels: {{- include "sia.labels" $ctx | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {{- include "sia.selector" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "sia.labels" $ctx | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: {{ $name }}
+          image: {{ index $.Values.images $key }}
+          {{- include "sia.containerSecurity" $ | nindent 10 }}
+            runAsUser: 1001
+          ports:
+            - {name: http, containerPort: 3000}
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 2
+          startupProbe:
+            # The analyzer loads a spaCy model at startup.
+            httpGet: {path: /health, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 60
+          livenessProbe:
+            # The anonymizer once hung at boot (gunicorn worker deadlock).
+            # Docker leaves such a container running; Kubernetes restarts it.
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          resources: {{- toYaml (index $.Values.resources $key) | nindent 12 }}
+{{- end }}

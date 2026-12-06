@@ -13,10 +13,14 @@ name. Every request goes through `ToolExecutor`, which:
     metadata only (tool, arguments, outcome, size), never log contents, which
     may contain personal data.
 
-Docker is reached through `docker compose` with fixed argument lists, never a
-shell. A read-only Docker socket would not be enough: the Docker API has no
-read-only mode, and a socket mount gives full control of the host. The
-allowlist here is the real boundary.
+Two backends, same tools:
+
+- Docker Compose: `docker compose` with fixed argument lists, never a shell.
+  A read-only Docker socket would not help: the Docker API has no read-only
+  mode. Here the allowlist in this file is the only boundary.
+- Kubernetes: `kubectl` as the `infra-agent` ServiceAccount. The API server
+  enforces its RBAC role (read pods, logs, workloads; delete pods; nothing
+  else), so the boundary holds even if this file is changed.
 """
 
 from __future__ import annotations
@@ -45,7 +49,7 @@ MAX_OUTPUT_CHARS = 6000
 
 
 class Backend(Protocol):
-    """What the tools need from the infrastructure. Phase 3 adds a Kubernetes one."""
+    """What the tools need from the infrastructure."""
 
     def services(self) -> list[str]: ...
     def status(self) -> list[dict[str, str]]: ...
@@ -95,17 +99,105 @@ class DockerComposeBackend:
         return self._compose("logs", "--no-color", "--no-log-prefix", "--timestamps", "--tail", str(lines), service)
 
     def gateway_health(self) -> dict[str, Any]:
-        try:
-            with urllib.request.urlopen(f"{self.gateway_url}/health/readiness", timeout=5) as r:
-                return {"reachable": True, "http": r.status, **json.load(r)}
-        except urllib.error.HTTPError as e:
-            return {"reachable": True, "http": e.code}
-        except Exception as e:  # connection refused, timeout
-            return {"reachable": False, "error": type(e).__name__}
+        return probe_gateway(self.gateway_url)
 
     def restart(self, service: str) -> str:
         self._compose("restart", service, timeout=120)
         return f"restarted {service}"
+
+
+class KubernetesBackend:
+    """The cluster, seen through the infra-agent ServiceAccount's kubeconfig."""
+
+    LABEL = "app.kubernetes.io/name"
+
+    def __init__(
+        self,
+        kubeconfig: Path = ROOT / "deploy" / ".kube" / "infra-agent.kubeconfig",
+        gateway_url: str = "http://127.0.0.1:4000",
+    ) -> None:
+        if not kubeconfig.exists():
+            raise FileNotFoundError(f"{kubeconfig} not found: run `bash deploy/up.sh` first")
+        self.kubeconfig = kubeconfig
+        self.gateway_url = gateway_url
+
+    def _kubectl(self, *args: str, timeout: int = 60) -> str:
+        # Fixed argument list, no shell, and never the admin kubeconfig.
+        r = subprocess.run(
+            ["kubectl", "--kubeconfig", str(self.kubeconfig), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(r.stderr.strip()[:300] or f"kubectl exited {r.returncode}")
+        return r.stdout
+
+    def _workloads(self) -> dict[str, str]:
+        items = json.loads(self._kubectl("get", "deployments,statefulsets", "-o", "json"))["items"]
+        return {i["metadata"]["name"]: i["kind"].lower() for i in items}
+
+    def services(self) -> list[str]:
+        return sorted(self._workloads())
+
+    def status(self) -> list[dict[str, str]]:
+        pods = json.loads(self._kubectl("get", "pods", "-o", "json"))["items"]
+        rows = []
+        for name in self.services():
+            mine = [
+                p
+                for p in pods
+                if p["metadata"].get("labels", {}).get(self.LABEL) == name
+                and not p["metadata"].get("deletionTimestamp")  # pods being replaced
+            ]
+            if not mine:
+                rows.append({"service": name, "state": "missing", "health": "n/a", "status": "no pods"})
+                continue
+            for p in mine:
+                cs = p["status"].get("containerStatuses") or []
+                waiting = [c["state"]["waiting"].get("reason", "") for c in cs if "waiting" in c.get("state", {})]
+                last = [
+                    c["lastState"]["terminated"].get("reason", "")
+                    for c in cs
+                    if "terminated" in c.get("lastState", {})
+                ]
+                restarts = sum(c.get("restartCount", 0) for c in cs)
+                phase = p["status"].get("phase", "Unknown")
+                rows.append(
+                    {
+                        "service": name,
+                        "state": waiting[0] if waiting else ("running" if phase == "Running" else phase.lower()),
+                        "health": "healthy" if cs and all(c.get("ready") for c in cs) else "unhealthy",
+                        "status": f"pod {p['metadata']['name']}, restarts {restarts}"
+                        + (f", last exit: {last[0]}" if last else ""),
+                    }
+                )
+        return rows
+
+    def logs(self, service: str, lines: int) -> str:
+        kind = self._workloads()[service]
+        return self._kubectl("logs", f"{kind}/{service}", "--tail", str(lines), "--timestamps")
+
+    def gateway_health(self) -> dict[str, Any]:
+        return probe_gateway(self.gateway_url)
+
+    def restart(self, service: str) -> str:
+        # Deleting the pod is the narrowest restart: its controller recreates it
+        # from an unchanged spec. The agent's role cannot edit the spec itself.
+        out = self._kubectl("delete", "pod", "-l", f"{self.LABEL}={service}", "--wait=false")
+        return out.strip() or f"no pods found for {service}"
+
+
+def probe_gateway(url: str) -> dict[str, Any]:
+    try:
+        with urllib.request.urlopen(f"{url}/health/readiness", timeout=5) as r:
+            return {"reachable": True, "http": r.status, **json.load(r)}
+    except urllib.error.HTTPError as e:
+        return {"reachable": True, "http": e.code}
+    except Exception as e:  # connection refused, timeout
+        return {"reachable": False, "error": type(e).__name__}
 
 
 # --------------------------------------------------------------------------- runbooks

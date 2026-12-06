@@ -32,7 +32,7 @@ import httpx
 from dotenv import load_dotenv
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from tools import Approver, DockerComposeBackend, ToolExecutor, deny_all, search_runbooks, unwrap  # noqa: E402
+from tools import Approver, DockerComposeBackend, KubernetesBackend, ToolExecutor, deny_all, search_runbooks, unwrap  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 MODEL = "local-chat"
@@ -192,6 +192,12 @@ def main() -> int:
     p = argparse.ArgumentParser(description="On-call assistant for the secure LLM platform")
     p.add_argument("question", nargs="+", help="What is wrong, in your words")
     p.add_argument("--no-approve", action="store_true", help="Deny every change without asking")
+    p.add_argument(
+        "--backend",
+        choices=["compose", "k8s"],
+        default=os.environ.get("AGENT_BACKEND", "compose"),
+        help="Where the platform runs (default: $AGENT_BACKEND or compose)",
+    )
     args = p.parse_args()
 
     key = os.environ.get("INFRA_AGENT_KEY")
@@ -200,8 +206,14 @@ def main() -> int:
         return 2
 
     approver: Approver = deny_all if args.no_approve else ask_operator
-    executor = ToolExecutor(DockerComposeBackend(os.environ.get("GATEWAY_URL", "http://127.0.0.1:4000")), approver)
-    agent = InfraAgent(executor, key, os.environ.get("GATEWAY_URL", "http://127.0.0.1:4000"), on_event=print)
+    gateway = os.environ.get("GATEWAY_URL", "http://127.0.0.1:4000")
+    try:
+        backend = KubernetesBackend(gateway_url=gateway) if args.backend == "k8s" else DockerComposeBackend(gateway)
+    except FileNotFoundError as e:
+        print(e)
+        return 2
+    executor = ToolExecutor(backend, approver)
+    agent = InfraAgent(executor, key, gateway, on_event=print)
     try:
         result = agent.run(" ".join(args.question))
     except RuntimeError as e:
