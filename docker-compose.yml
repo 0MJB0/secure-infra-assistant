@@ -51,6 +51,7 @@ services:
       STORE_MODEL_IN_DB: "False"
     volumes:
       - ./litellm/config.yaml:/app/config.yaml:ro
+      - ./litellm/presidio-recognizers.json:/app/presidio-recognizers.json:ro
     ports:
       - "127.0.0.1:4000:4000"
     extra_hosts:

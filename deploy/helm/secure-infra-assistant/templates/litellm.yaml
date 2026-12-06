@@ -2,6 +2,9 @@
 {{- if not .Values.litellmConfig }}
 {{- fail "litellmConfig is empty: install with --set-file litellmConfig=litellm/config.yaml" }}
 {{- end }}
+{{- if not .Values.presidioRecognizers }}
+{{- fail "presidioRecognizers is empty: install with --set-file presidioRecognizers=litellm/presidio-recognizers.json" }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -10,6 +13,8 @@ metadata:
 data:
   config.yaml: |
     {{- .Values.litellmConfig | nindent 4 }}
+  presidio-recognizers.json: |
+    {{- .Values.presidioRecognizers | nindent 4 }}
 ---
 apiVersion: v1
 kind: Service
@@ -37,7 +42,7 @@ spec:
       labels: {{- include "sia.labels" $ctx | nindent 8 }}
       annotations:
         # Roll the pod when the gateway config changes (compose did not).
-        checksum/config: {{ .Values.litellmConfig | sha256sum }}
+        checksum/config: {{ print .Values.litellmConfig .Values.presidioRecognizers | sha256sum }}
     spec:
       automountServiceAccountToken: false
       initContainers:
@@ -110,6 +115,7 @@ spec:
           resources: {{- toYaml .Values.resources.litellm | nindent 12 }}
           volumeMounts:
             - {name: config, mountPath: /app/config.yaml, subPath: config.yaml, readOnly: true}
+            - {name: config, mountPath: /app/presidio-recognizers.json, subPath: presidio-recognizers.json, readOnly: true}
       volumes:
         - name: config
           configMap: {name: litellm-config}

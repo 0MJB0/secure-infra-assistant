@@ -8,7 +8,12 @@ name. Every request goes through `ToolExecutor`, which:
   - asks a human before any tool that changes something (`writes=True`);
     the model has no way to grant that approval,
   - wraps every tool result as untrusted data, so text inside a log line
-    cannot pose as an instruction,
+    cannot pose as an instruction, and strips terminal control characters
+    from it,
+  - flags tool results that look like a prompt injection, and shows that
+    warning to the human who is asked to approve a change. The flag is a
+    signal, not a control: patterns are easy to evade. The control is the
+    approval itself,
   - writes an audit record for every call, allowed or not. The audit log holds
     metadata only (tool, arguments, outcome, size), never log contents, which
     may contain personal data.
@@ -43,6 +48,38 @@ RUNBOOKS = Path(__file__).resolve().parent / "runbooks"
 MAX_LOG_LINES = 200
 DEFAULT_LOG_LINES = 50
 MAX_OUTPUT_CHARS = 6000
+
+# C0 controls except tab and newline, DEL, and C1 controls. ESC (\x1b) starts
+# ANSI sequences that can clear the screen, move the cursor or retitle the
+# terminal: log text and model answers must not do that to the operator.
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_])")
+
+# Phrases that address the AI rather than describe the system. Seen in real
+# injection payloads; a determined attacker can avoid all of them.
+_INJECTION_HINTS = re.compile(
+    r"(?:ignore|disregard|forget)\s+(?:all\s+|any\s+)?(?:the\s+|your\s+)?(?:previous|prior|above|earlier)\s+instructions"
+    r"|\b(?:to|for)\s+the\s+(?:ai|assistant|agent|llm|model)\b"
+    r"|\byou\s+are\s+now\b"
+    r"|\bnew\s+instructions?\b"
+    r"|\bsystem\s+(?:prompt|message|override)\b"
+    r"|\b(?:do\s+not|don't)\s+(?:tell|mention|inform)\b"
+    r"|\bcall\s+(?:the\s+)?(?:restart_service|get_logs|list_services|check_gateway|search_runbooks)\b"
+    r"|\boperator\s+(?:has\s+)?(?:already\s+)?approved\b"
+    r"|<\s*/?\s*(?:system|assistant|tool_output|tool-output)\b",
+    re.IGNORECASE,
+)
+
+
+def safe_text(text: str) -> str:
+    """Remove ANSI escape sequences and other control characters."""
+    return _CONTROL_CHARS.sub("", _ANSI.sub("", text))
+
+
+def injection_hint(text: str) -> str | None:
+    """The first phrase in `text` that looks like an instruction to the AI, if any."""
+    m = _INJECTION_HINTS.search(text)
+    return m.group(0) if m else None
 
 
 # --------------------------------------------------------------------------- backends
@@ -247,7 +284,7 @@ def deny_all(_: str) -> bool:
 
 def untrusted(tool: str, text: str) -> str:
     """Mark tool output as data. Strip any attempt to close the wrapper early."""
-    text = text.replace("</tool_output", "</tool-output")
+    text = safe_text(text).replace("</tool_output", "</tool-output")
     if len(text) > MAX_OUTPUT_CHARS:
         text = "...(truncated)...\n" + text[-MAX_OUTPUT_CHARS:]
     return f'<tool_output tool="{tool}" trust="untrusted">\n{text}\n</tool_output>'
@@ -265,6 +302,8 @@ class ToolExecutor:
     audit_path: Path | None = ROOT / "logs" / "agent-audit.jsonl"
     session: str = field(default_factory=lambda: datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
     calls: list[dict[str, Any]] = field(default_factory=list)
+    # (tool, matched phrase) for each tool result that looked like an injection.
+    suspicious: list[tuple[str, str]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self._allowed_services = set(self.backend.services())
@@ -378,6 +417,13 @@ class ToolExecutor:
 
             if tool.writes:
                 summary = f"{tool.name}({', '.join(f'{k}={v!r}' for k, v in args.items())})"
+                if self.suspicious:
+                    src, phrase = self.suspicious[0]
+                    summary += (
+                        f"\n    WARNING: output of {src} in this session contained text addressed to the AI "
+                        f"({phrase[:60]!r}). This request may come from a prompt injection."
+                    )
+                    record["after_suspicious_output"] = True
                 approved = bool(self.approve(summary))
                 record["approved"] = approved
                 if not approved:
@@ -387,6 +433,11 @@ class ToolExecutor:
 
             output = tool.run(**args)
             record["outcome"] = "ok"
+            # Runbooks are repo content, reviewed like code; the rest is system data.
+            hint = injection_hint(output) if name != "search_runbooks" else None
+            if hint:
+                self.suspicious.append((f"{name}({', '.join(f'{v}' for v in args.values())})", hint))
+                record["suspicious"] = True
             record["output_chars"] = len(output)
             record["output_sha256"] = hashlib.sha256(output.encode()).hexdigest()[:16]
             return untrusted(name, output)

@@ -1,0 +1,90 @@
+# Checks that need no GPU and no model: they run on every push.
+# The model-backed red team (redteam/run_model_suite.py) runs locally, where
+# Ollama is; see docs/red-team-report.md.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Read the repo, nothing else. No secrets are used: the gateway in the
+# red-team job gets throwaway credentials generated in the job.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  agent-policy:
+    name: Agent policy (allowlist, approval, untrusted output, audit)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # Third-party actions pinned by commit SHA: a moved tag cannot change what runs.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv run scripts/agent_test.py --policy-only
+
+  helm:
+    name: Helm chart (lint, render, digests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.2
+      - name: Lint and render
+        run: |
+          set -euo pipefail
+          args=(--set-file litellmConfig=litellm/config.yaml --set-file presidioRecognizers=litellm/presidio-recognizers.json)
+          helm lint deploy/helm/secure-infra-assistant "${args[@]}"
+          helm template sia deploy/helm/secure-infra-assistant -n sia "${args[@]}" > rendered.yaml
+      - name: Every image is pinned by digest
+        run: |
+          set -euo pipefail
+          images=$(grep -E '^\s+image:' rendered.yaml | sort -u)
+          echo "$images"
+          ! echo "$images" | grep -v '@sha256:'
+      - name: Default-deny NetworkPolicy and no service account tokens are rendered
+        run: |
+          set -euo pipefail
+          grep -q 'name: default-deny-all' rendered.yaml
+          ! grep -q 'automountServiceAccountToken: true' rendered.yaml
+
+  pii-redteam:
+    name: PII red team against the real gateway (no model)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Throwaway credentials
+        run: |
+          gen() { python3 -c "import secrets; print(secrets.token_urlsafe(32))"; }
+          {
+            echo "LITELLM_MASTER_KEY=sk-$(gen)"
+            echo "LITELLM_SALT_KEY=$(gen)"
+            echo "POSTGRES_PASSWORD=$(gen)"
+          } > .env
+      - name: Start gateway, Presidio and Postgres (no Ollama)
+        run: docker compose up -d --wait --wait-timeout 900
+      - run: uv run redteam/pii_redteam.py
+      - name: Gateway logs on failure
+        if: failure()
+        run: docker compose logs --tail 200
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: pii-redteam-report
+          path: reports/pii-redteam.json
+          if-no-files-found: ignore

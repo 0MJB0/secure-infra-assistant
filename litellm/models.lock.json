@@ -1,0 +1,6 @@
+{
+  "_comment": "Ollama model digests the gateway was tested with. Check with: uv run scripts/verify_models.py. Update only after re-running the test suites on the new weights.",
+  "qwen3:4b-instruct": "0edcdef34593eac1aa2be9c7d06c432dcf81945adca5eca2f27662c18f168ba0",
+  "qwen3:1.7b": "8f68893c685c3ddff2aa3fffce2aa60a30bb2da65ca488b61fff134a4d1730e7",
+  "nomic-embed-text:latest": "0a109f422b47e3a30ba2b10eca18548e944e8a23073ee3f3e947efcf3c45e59f"
+}

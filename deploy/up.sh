@@ -43,6 +43,7 @@ kubectl -n "$NS" create secret generic "$SECRET" \
 # 4. The platform.
 helm upgrade --install sia deploy/helm/secure-infra-assistant -n "$NS" \
   --set-file litellmConfig=litellm/config.yaml \
+  --set-file presidioRecognizers=litellm/presidio-recognizers.json \
   --wait --timeout 15m
 
 # 5. A kubeconfig for the agent: its own ServiceAccount, a token that expires

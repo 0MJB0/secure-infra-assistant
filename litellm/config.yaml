@@ -65,6 +65,14 @@ guardrails:
         IBAN_CODE: MASK
         CRYPTO: MASK
         US_SSN: MASK
+        # Custom recognizers (presidio-recognizers.json), added after the
+        # Phase 4 red team found these passed through unmasked: credentials
+        # and API keys, Estonian and Turkish national IDs, "name at domain
+        # dot com" and look-alike "@" emails.
+        SECRET: MASK
+        EE_PERSONAL_CODE: MASK
+        TR_NATIONAL_ID: MASK
+      presidio_ad_hoc_recognizers: /app/presidio-recognizers.json
 
 litellm_settings:
   drop_params: true

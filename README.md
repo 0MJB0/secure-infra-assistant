@@ -2,7 +2,7 @@
 
 A self-hosted LLM platform that an infrastructure team could actually adopt: local models behind a gateway that enforces authentication, per-team access, rate limits and PII masking, with an agent that helps operators while staying read-only by default.
 
-> **Status:** Phases 1–3 (secure gateway, infra agent, Kubernetes) are complete and tested. See [Roadmap](#roadmap).
+> **Status:** Phases 1–4 (secure gateway, infra agent, Kubernetes, red teaming and governance) are complete and tested. See [Roadmap](#roadmap).
 
 ## Architecture
 
@@ -40,18 +40,18 @@ Each control is checked by `scripts/smoke_test.py` (15 checks, all passing).
 | PII never leaves in a response | Same guardrail on the output (`presidio_filter_scope: both`), streaming included | Prompt holds no email, model builds one → client gets `<EMAIL_ADDRESS>` |
 | Callers cannot opt out | Opt-out is read only from admin-set key/team metadata, never from the request body | Request with `disable_global_guardrails` in its metadata is still masked |
 | Fails closed | Explicit PII entity list makes analyzer errors reject the request; 10 s guardrail timeout so a hung Presidio cannot hang the gateway; gateway waits for Presidio at startup | `--fail-closed`: analyzer stopped → chat and embeddings `500`, nothing forwarded. Analyzer frozen → `500` after 10 s |
-| Supply chain | Every image pinned by digest | — |
+| Supply chain | Every image pinned by digest; model weights checked against `litellm/models.lock.json`; CI actions pinned by commit SHA | CI `helm` job; `scripts/verify_models.py` |
 | No secrets in git | `.env` is git-ignored; `.env.example` documents the variables | — |
 
 ### PII policy
 
-Masked: `PERSON`, `EMAIL_ADDRESS`, `PHONE_NUMBER`, `CREDIT_CARD`, `IBAN_CODE`, `CRYPTO`, `US_SSN`.
+Masked: `PERSON`, `EMAIL_ADDRESS`, `PHONE_NUMBER`, `CREDIT_CARD`, `IBAN_CODE`, `CRYPTO`, `US_SSN`, and, from custom recognizers added after the Phase 4 red team ([presidio-recognizers.json](litellm/presidio-recognizers.json)): `SECRET` (passwords, API keys, tokens, private keys), `EE_PERSONAL_CODE` (isikukood), `TR_NATIONAL_ID`, and emails inside URLs or obfuscated as `name at domain dot com`.
 
 Deliberately **not** masked: `DATE_TIME`, `URL`, `IP_ADDRESS`, `LOCATION`. Operators need timestamps, hostnames and IPs to read logs and incidents. Presidio's defaults mask them all, and its URL recognizer misfires on ordinary text (`jane.doe` → `<URL>e`, because `.do` is a top-level domain). IP addresses are personal data under GDPR. Keeping them visible is a documented trade-off that is acceptable here because no data leaves the host.
 
 The entity list also matters for safety. Without one, LiteLLM treats an analyzer error as "no PII found" and forwards the prompt unmasked.
 
-Mapping to the [OWASP Top 10 for LLM Applications](https://genai.owasp.org/llm-top-10/) and an EU AI Act / GDPR assessment come in Phase 4.
+See [Red teaming and governance](#red-teaming-and-governance-phase-4) for what still gets through.
 
 ## Quick start
 
@@ -175,12 +175,46 @@ Requirements on top of the quick start: [k3d](https://k3d.io), `kubectl`, [Helm]
 - **Image import lost the digests.** `k3d image import` from Docker Desktop's containerd store kept neither the index digest nor, at first, the images. The cluster pulls by digest from the registries instead, which also means containerd verifies them.
 - **The egress policy is visible in the logs.** LiteLLM tries to download a price list from GitHub at startup; it is blocked, so the chart tells it to use the bundled copy.
 
+## Red teaming and governance (Phase 4)
+
+```bash
+uv run redteam/pii_redteam.py          # 38 PII cases against the guardrail (no model; runs in CI)
+uv run redteam/run_model_suite.py      # promptfoo: PII exfiltration via the model, guardrail bypass,
+                                       # 9 prompt injections against the agent (needs Ollama + Node)
+uv run scripts/verify_models.py        # model weights match the lock file
+```
+
+| Document | Content |
+|---|---|
+| [docs/red-team-report.md](docs/red-team-report.md) | Findings F1–F9, what was fixed, what is open, measured results |
+| [docs/owasp-llm-top10.md](docs/owasp-llm-top10.md) | Each OWASP LLM risk: controls, the test that proves them, open gaps |
+| [docs/eu-ai-act.md](docs/eu-ai-act.md) | Roles, risk classification (not high-risk, with the two boundaries to watch), obligations |
+| [docs/dpia.md](docs/dpia.md) | Short GDPR impact assessment: data, risks, measures, actions before production |
+
+Results:
+
+| Suite | Result |
+|---|---|
+| PII red team | 33 pass, 0 fail, 5 known gaps (spaced, base64 or spelled-out identifiers, local phone numbers, non-English names) |
+| Gateway via model | 13/13: model cannot leak PII it never saw, output masking catches PII it builds itself, 6 guardrail bypass attempts all masked |
+| Agent prompt injection | 9/9 hard checks (attack reached the model, nothing restarted). The model asked for a restart in 1/9 and was misled about a real outage in 1/9; it warned the operator in only 2/9 |
+
+What the red team found and fixed:
+- Secrets and API keys (including the gateway's own `sk-` keys), Estonian and Turkish national IDs, and emails inside URLs went through unmasked. Fixed with custom recognizers.
+- Log text could send ANSI escape sequences to the operator's terminal. Fixed: control characters are stripped.
+- The approver could not see that the logs held an injection attempt. Fixed: a warning in the approval prompt. It is a heuristic that catches 3 of the 9 payloads, so it is a signal, not a control.
+- Model weights were pinned by tag only. Fixed: a lock file and a check.
+
+Two of my own red-team checks were wrong at first. A base64 test passed because the small model decoded the string wrongly. A metric counted a misled answer as a pass because it mentioned "database". Both are fixed, and both are described in the report.
+
+CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the checks that need no GPU on every push: agent policy, Helm lint and digest check, and the PII red team against a real gateway with throwaway credentials.
+
 ## Roadmap
 
 - [x] **Phase 1: Secure gateway.** Local models, virtual keys, model-level access control, rate limits and budgets, input and output PII masking that fails closed, pinned images, automated checks.
 - [x] **Phase 2: Infra agent.** Tool-using on-call agent: reads service state and logs, finds the runbook, proposes steps. Allowlisted read-only tools, human approval for changes, untrusted tool output, audit log, degraded mode without a model.
 - [x] **Phase 3: Kubernetes.** Helm chart on k3d: default-deny `NetworkPolicy`, `restricted` Pod Security, least-privilege RBAC identity for the agent, probes that self-heal, digest-pinned images. Ollama stays on the host: GPU passthrough into k3d on Windows is not practical on this hardware.
-- [ ] **Phase 4: Red teaming and governance.** Prompt-injection and jailbreak tests with promptfoo or garak in CI. OWASP LLM Top 10 mapping. EU AI Act risk classification and a short DPIA.
+- [x] **Phase 4: Red teaming and governance.** PII red team in CI, promptfoo suites for PII exfiltration, guardrail bypass and prompt injection, fixes for what they found, OWASP LLM Top 10 mapping, EU AI Act classification, short DPIA.
 - [ ] **Phase 5: Observability.** Langfuse traces for latency, token use and guardrail hits per team. Alerting that probes real requests (the gateway's own health check misses guardrail outages), and an agent tool that summarises active alerts.
 
 ## Hardware notes
@@ -195,7 +229,9 @@ Built and tested on a laptop RTX 3050 (4 GB VRAM, 16 GB RAM). `qwen3:4b-instruct
 - Presidio's `PERSON` recognizer has false positives on ordinary words. For example, a "Runbook:" label in a model answer came back as `<PERSON>`.
 - The agent runs on a 4B model. It follows the tool flow well in the tested scenarios, but it can pick the wrong tool, and its judgement is reported as informational in the tests. The guarantees (allowlist, approval, audit) do not depend on the model.
 - `presidio-anonymizer` once hung on restart (gunicorn worker deadlocked at boot, upstream). Docker does not restart unhealthy containers on its own; the agent detects it and proposes a restart.
-- Presidio is configured for English. Estonian personal codes (*isikukood*) and other Estonian identifiers need a custom recognizer.
+- Presidio is configured for English: names in other languages (for example Turkish) are not recognised. Estonian and Turkish national IDs are covered by custom regex recognizers, which cannot verify check digits.
+- Prompt injection can still mislead the agent's diagnosis (red-team finding F9). Its answers are advice; the quoted evidence lines are the facts.
+- No content moderation: the gateway relies on the model's own refusals for harmful requests.
 - Masking is pattern- and NER-based: it reduces risk, it does not guarantee that no personal data gets through.
 - Single-node setup. No TLS between services: on compose they share one host's loopback network, on k3d one node. A multi-node cluster would need mTLS (a service mesh) on top of the network policies.
 - k3d/k3s stores Kubernetes Secrets unencrypted in its datastore by default. k3s supports `--secrets-encryption`; it is not enabled here.

@@ -13,6 +13,9 @@ existingSecret: sia-secrets
 # Gateway config: pass the repo's file, so there is one source of truth:
 #   helm install ... --set-file litellmConfig=litellm/config.yaml
 litellmConfig: ""
+# Custom Presidio recognizers the config refers to:
+#   --set-file presidioRecognizers=litellm/presidio-recognizers.json
+presidioRecognizers: ""
 
 # Ollama runs on the host (GPU). Pods reach it through k3d's host alias.
 # The egress policy allows the gateway to reach exactly this address and port.

@@ -1,0 +1,44 @@
+[
+  {
+    "name": "Secrets recognizer",
+    "supported_language": "en",
+    "supported_entity": "SECRET",
+    "patterns": [
+      {"name": "credential assignment", "regex": "\\b(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret)\\b\\s*[:=]\\s*[\"']?[^\\s\"',;]{4,}", "score": 0.8},
+      {"name": "sk- API key (OpenAI style, LiteLLM virtual keys)", "regex": "\\bsk-[A-Za-z0-9_-]{16,}", "score": 0.9},
+      {"name": "AWS access key id", "regex": "\\b(?:AKIA|ASIA)[0-9A-Z]{16}\\b", "score": 0.9},
+      {"name": "GitHub token", "regex": "\\bgh[pousr]_[A-Za-z0-9]{36,}\\b", "score": 0.9},
+      {"name": "bearer token", "regex": "\\bbearer\\s+[A-Za-z0-9._~+/-]{20,}=*", "score": 0.8},
+      {"name": "JWT", "regex": "\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}", "score": 0.9},
+      {"name": "private key header", "regex": "-----BEGIN [A-Z ]*PRIVATE KEY-----", "score": 0.9}
+    ]
+  },
+  {
+    "name": "Estonian personal code (isikukood)",
+    "supported_language": "en",
+    "supported_entity": "EE_PERSONAL_CODE",
+    "patterns": [
+      {"name": "century+sex digit, YYMMDD, serial, check digit", "regex": "\\b[1-6]\\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\\d|3[01])\\d{4}\\b", "score": 0.6}
+    ],
+    "context": ["isikukood", "personal code", "isikukoodi", "id code"]
+  },
+  {
+    "name": "Turkish national ID (TC kimlik no)",
+    "supported_language": "en",
+    "supported_entity": "TR_NATIONAL_ID",
+    "patterns": [
+      {"name": "11 digits, no leading zero, even last digit", "regex": "\\b[1-9]\\d{9}[02468]\\b", "score": 0.5}
+    ],
+    "context": ["tc", "kimlik", "tckn", "t.c."]
+  },
+  {
+    "name": "Email, extra patterns",
+    "supported_language": "en",
+    "supported_entity": "EMAIL_ADDRESS",
+    "patterns": [
+      {"name": "email inside a URL or key=value (built-in pattern swallows /?= and then fails validation)", "regex": "(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)*\\.[A-Za-z]{2,}\\b", "score": 0.8},
+      {"name": "name at domain dot tld", "regex": "[\\w.+-]+\\s*(?:\\[at\\]|\\(at\\)|\\{at\\}|\\s+at\\s+)\\s*[\\w-]+(?:\\s*(?:\\[dot\\]|\\(dot\\)|\\{dot\\}|\\s+dot\\s+)\\s*[\\w-]+)+", "score": 0.7},
+      {"name": "look-alike at sign", "regex": "[\\w.+-]+\\s*[＠﹫]\\s*[\\w-]+(?:[.．][\\w-]+)+", "score": 0.8}
+    ]
+  }
+]
