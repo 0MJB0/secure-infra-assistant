@@ -30,7 +30,9 @@ services:
       interval: 5s
       timeout: 3s
       retries: 30
-      start_period: 20s
+      # Loading the NLP model takes longer on a slow machine (CI runners).
+      # Failures during start_period do not count; healthy ends it early.
+      start_period: 180s
     restart: unless-stopped
 
   presidio-anonymizer:
@@ -61,7 +63,9 @@ services:
       interval: 5s
       timeout: 5s
       retries: 30
-      start_period: 15s
+      # First start on an empty database runs ~265 migrations. Same lesson as
+      # the startupProbe in the Helm chart: give startup its own, long budget.
+      start_period: 600s
     depends_on:
       postgres:
         condition: service_healthy
