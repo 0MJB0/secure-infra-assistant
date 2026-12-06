@@ -33,9 +33,10 @@ model_list:
       input_cost_per_token: 0.0000001
 
 guardrails:
-  # Masks personal data in prompts before they reach the model, and in
-  # responses before they reach the client. Runs on every request; callers
-  # cannot switch it off (only admin-set key/team metadata can).
+  # Masks personal data in prompts (chat and embedding input) before they
+  # reach the model, and in responses before they reach the client. Runs on
+  # every request; callers cannot switch it off (only admin-set key/team
+  # metadata can).
   - guardrail_name: presidio-pii
     litellm_params:
       guardrail: presidio
@@ -43,6 +44,10 @@ guardrails:
       default_on: true
       presidio_filter_scope: both   # input and output
       presidio_language: en
+      # A hung Presidio must not hang the gateway: give up after 10 s and
+      # reject the request (fail closed) instead of waiting for the 120 s
+      # request timeout.
+      timeout: 10
       # Explicit entity list, for two reasons:
       # 1. Fail closed: with an entity list, an analyzer error rejects the
       #    request. Without one, LiteLLM treats an error as "no PII found" and

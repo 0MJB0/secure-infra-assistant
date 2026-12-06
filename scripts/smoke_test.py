@@ -37,6 +37,8 @@ load_dotenv(ROOT / ".env")
 
 BASE = os.environ.get("GATEWAY_URL", "http://127.0.0.1:4000")
 MASTER = os.environ["LITELLM_MASTER_KEY"]
+# Used only by the embedding check, to compare against the model directly.
+OLLAMA = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
 ADMIN = {"Authorization": f"Bearer {MASTER}"}
 GUARDRAIL = "presidio-pii"
 
@@ -179,6 +181,31 @@ def check_pii_masking(client: httpx.Client, key: str) -> None:
         streamed.strip()[:60] or f"HTTP {r.status_code}",
     )
 
+    # Embeddings carry their text in `input`, not `messages`. Proof without
+    # trusting any header: the vector the gateway returns must be identical to
+    # Ollama's vector for the *masked* text.
+    text = f"Contact {FAKE_EMAIL} about the outage"
+    r = client.post(f"{BASE}/v1/embeddings", headers={"Authorization": f"Bearer {MASTER}"}, json={"model": "local-embed", "input": text})
+    if r.status_code != 200:
+        check("Embedding input is masked", False, r.text[:200])
+    else:
+        via_gateway = r.json()["data"][0]["embedding"]
+
+        def direct(t: str) -> list[float]:
+            d = client.post(f"{OLLAMA}/api/embed", json={"model": "nomic-embed-text", "input": t})
+            return d.json()["embeddings"][0]
+
+        def diff(a: list[float], b: list[float]) -> float:
+            return max(abs(x - y) for x, y in zip(a, b))
+
+        d_masked = diff(via_gateway, direct(text.replace(FAKE_EMAIL, "<EMAIL_ADDRESS>")))
+        d_raw = diff(via_gateway, direct(text))
+        check(
+            "Embedding input is masked",
+            d_masked < 1e-4 < d_raw,
+            f"distance to masked text {d_masked:.1e}, to raw text {d_raw:.1e}",
+        )
+
     # 4. A client cannot switch the guardrail off from the request body.
     r = chat(
         client,
@@ -230,6 +257,16 @@ def check_fail_closed(client: httpx.Client, key: str) -> None:
         check(
             "Requests are rejected when the PII analyzer is down",
             r.status_code != 200 and not leaked(body),
+            f"HTTP {r.status_code}",
+        )
+        r = client.post(
+            f"{BASE}/v1/embeddings",
+            headers=ADMIN,
+            json={"model": "local-embed", "input": f"Contact {FAKE_EMAIL}"},
+        )
+        check(
+            "Embedding requests are rejected when the PII analyzer is down",
+            r.status_code != 200 and not leaked(r.text),
             f"HTTP {r.status_code}",
         )
     finally:
