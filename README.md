@@ -283,7 +283,6 @@ Built and tested on a laptop RTX 3050 (4 GB VRAM, 16 GB RAM). `qwen3:4b-instruct
 - Budgets are checked before each request, so the request that crosses the budget still completes. Spend is written to Postgres in batches, a few seconds late.
 - The gateway's `/health/readiness` reports `healthy` while every request fails because Presidio is down: it does not check guardrail dependencies. Phase 5's prober covers this; anything that relies on the health endpoint alone does not.
 - Monitoring runs on compose only. On Kubernetes the same prober, rules and dashboard would go into kube-prometheus-stack; not done here.
-- No notification channel is configured (no Slack or e-mail secret in a laptop repo). Alerts are visible in Alertmanager, Grafana and to the agent.
 - The Prometheus scrape key is a read-only admin: besides metrics it can list keys (hashed) and spend logs. LiteLLM has no narrower role for `/metrics`.
 - Presidio's `PERSON` recognizer has false positives on ordinary words. For example, a "Runbook:" label in a model answer came back as `<PERSON>`.
 - The agent runs on a 4B model. It follows the tool flow well in the tested scenarios, but it can pick the wrong tool, and its judgement is reported as informational in the tests. The guarantees (allowlist, approval, audit) do not depend on the model.

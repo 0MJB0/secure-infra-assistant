@@ -1,15 +1,5 @@
-# Alerts are grouped and kept here; the infra agent reads them through the
-# Alertmanager API (get_alerts tool). No notification channel is configured:
-# this repository runs on one laptop, and a Slack or e-mail secret does not
-# belong in it. To page someone, add a receiver, for example:
-#
-#   receivers:
-#     - name: oncall
-#       slack_configs:
-#         - api_url_file: /run/secrets/slack_webhook
-#           channel: "#llm-platform"
-#
-# and route severity=critical to it.
+# Alerts are grouped and kept here. Operators see them in Alertmanager and
+# Grafana; the infra agent reads them through the Alertmanager API (get_alerts).
 route:
   receiver: default
   group_by: [alertname]
