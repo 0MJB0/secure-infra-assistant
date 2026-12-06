@@ -1,0 +1,102 @@
+# promtool test rules rules_test.yml   (CI runs this in the Prometheus image)
+rule_files:
+  - rules.yml
+
+evaluation_interval: 15s
+
+tests:
+  # The case this phase exists for: Presidio is down, the gateway's own
+  # readiness check still says healthy, the end-to-end probe fails.
+  - interval: 15s
+    input_series:
+      - series: 'sia_probe_success{probe="presidio_analyzer"}'
+        values: "1 1 0x12"
+      - series: 'sia_probe_success{probe="gateway_e2e"}'
+        values: "1 1 0x12"
+      - series: "sia_gateway_readiness_ok"
+        values: "1x14"
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: PIIServiceDown
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: PIIServiceDown
+        exp_alerts:
+          - exp_labels: {severity: critical, probe: presidio_analyzer}
+            exp_annotations:
+              summary: "PII service presidio_analyzer does not work"
+              description: "presidio_analyzer failed its functional check for 1 minute. The gateway rejects every request until it is back (fail closed)."
+              runbook: presidio-down
+      - eval_time: 1m30s
+        alertname: GatewayEndToEndFailing
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: GatewayEndToEndFailing
+        exp_alerts:
+          - exp_labels: {severity: critical, probe: gateway_e2e}
+            exp_annotations:
+              summary: "Requests through the gateway fail"
+              description: "The synthetic request (chat with an email in it) has failed for 2 minutes. The gateway's own readiness check currently reports healthy: it does not see this failure."
+              runbook: gateway-5xx
+
+  # A leak fires at once, without waiting.
+  - interval: 15s
+    input_series:
+      - series: "sia_probe_pii_leaked"
+        values: "0 0 1"
+    alert_rule_test:
+      - eval_time: 15s
+        alertname: PIILeakDetected
+        exp_alerts: []
+      - eval_time: 30s
+        alertname: PIILeakDetected
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: "Personal data passed the gateway unmasked"
+              description: "The synthetic request's email address came back in the response. Masking is off or broken."
+              runbook: pii-leak
+
+  # A short blip does not page anyone.
+  - interval: 15s
+    input_series:
+      - series: 'sia_probe_success{probe="ollama"}'
+        values: "1 0 0 0 1 1 1 1 1 1 1 1"
+    alert_rule_test:
+      - eval_time: 2m30s
+        alertname: ModelServerDown
+        exp_alerts: []
+
+  # 10% errors for 5 minutes.
+  - interval: 1m
+    input_series:
+      - series: "litellm_proxy_total_requests_metric_total"
+        values: "0+100x12"
+      - series: "litellm_proxy_failed_requests_metric_total"
+        values: "0+10x12"
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: GatewayErrorRateHigh
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "More than 5% of gateway requests fail"
+              description: "10% of requests failed over the last 5 minutes."
+              runbook: gateway-5xx
+
+  # Budget: keys without a budget report a negative or infinite value; ignore those.
+  - interval: 15s
+    input_series:
+      - series: 'litellm_remaining_api_key_budget_metric{api_key_alias="team-a"}'
+        values: "0.05x8"
+      - series: 'litellm_remaining_api_key_budget_metric{api_key_alias="team-b"}'
+        values: "4x8"
+    alert_rule_test:
+      - eval_time: 90s
+        alertname: KeyBudgetNearlyExhausted
+        exp_alerts:
+          - exp_labels: {severity: info, api_key_alias: team-a}
+            exp_annotations:
+              summary: "Key team-a has less than $0.10 budget left"
+              description: "Requests with this key will be refused with HTTP 422 when the budget is spent."
+              runbook: rate-limit-budget

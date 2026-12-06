@@ -1,0 +1,114 @@
+# Alert rules. Unit-tested by rules_test.yml (promtool test rules), in CI.
+#
+# Each alert names a runbook (agent/runbooks/<name>.md): the infra agent's
+# get_alerts tool returns it, so an alert leads straight to the fix.
+groups:
+  - name: gateway
+    rules:
+      - alert: GatewayEndToEndFailing
+        # The probe sends a real chat request with personal data in it.
+        expr: sia_probe_success{probe="gateway_e2e"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Requests through the gateway fail"
+          description: >-
+            The synthetic request (chat with an email in it) has failed for 2 minutes.
+            The gateway's own readiness check currently reports
+            {{ with query "sia_gateway_readiness_ok" }}{{ if eq (. | first | value) 1.0 }}healthy: it does not see this failure{{ else }}unhealthy{{ end }}{{ end }}.
+          runbook: gateway-5xx
+
+      - alert: GatewayDown
+        expr: up{job="litellm"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Gateway does not answer metrics scrapes"
+          description: "Prometheus cannot scrape LiteLLM for 1 minute: the gateway is down or unreachable."
+          runbook: gateway-5xx
+
+      - alert: GatewayErrorRateHigh
+        expr: |
+          sum(rate(litellm_proxy_failed_requests_metric_total[5m]))
+            / sum(rate(litellm_proxy_total_requests_metric_total[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than 5% of gateway requests fail"
+          description: "{{ $value | humanizePercentage }} of requests failed over the last 5 minutes."
+          runbook: gateway-5xx
+
+  - name: pii
+    rules:
+      - alert: PIIServiceDown
+        # Fail-closed means a Presidio outage rejects every request.
+        expr: sia_probe_success{probe=~"presidio_.*"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "PII service {{ $labels.probe }} does not work"
+          description: "{{ $labels.probe }} failed its functional check for 1 minute. The gateway rejects every request until it is back (fail closed)."
+          runbook: presidio-down
+
+      - alert: PIILeakDetected
+        # The guardrail answered, but the probe's email came back unmasked.
+        # No "for": one leak is enough.
+        expr: sia_probe_pii_leaked == 1
+        labels:
+          severity: critical
+        annotations:
+          summary: "Personal data passed the gateway unmasked"
+          description: "The synthetic request's email address came back in the response. Masking is off or broken."
+          runbook: pii-leak
+
+      - alert: PIIGuardrailSlow
+        # The guardrail times out at 10 s and then rejects the request.
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(litellm_guardrail_latency_seconds_bucket[5m]))) > 5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "PII guardrail p95 latency above 5 s"
+          description: "p95 is {{ $value | humanizeDuration }}. At 10 s the gateway gives up and rejects requests."
+          runbook: presidio-down
+
+  - name: model
+    rules:
+      - alert: ModelServerDown
+        expr: sia_probe_success{probe="ollama"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Model server (Ollama) unreachable or missing models"
+          description: "Ollama on the host did not answer, or does not serve the expected models, for 2 minutes."
+          runbook: ollama-unreachable
+
+  - name: limits
+    rules:
+      - alert: KeyBudgetNearlyExhausted
+        expr: litellm_remaining_api_key_budget_metric < 0.10 and litellm_remaining_api_key_budget_metric >= 0
+        for: 1m
+        labels:
+          severity: info
+        annotations:
+          summary: "Key {{ $labels.api_key_alias }} has less than $0.10 budget left"
+          description: "Requests with this key will be refused with HTTP 422 when the budget is spent."
+          runbook: rate-limit-budget
+
+  - name: monitoring
+    rules:
+      - alert: ProberDown
+        expr: up{job="prober"} == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Synthetic prober is down: end-to-end failures would go unnoticed"
+          description: "Without the prober, only the gateway's own health check remains, and it misses guardrail outages."
+          runbook: gateway-5xx

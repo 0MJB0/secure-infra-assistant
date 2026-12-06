@@ -59,6 +59,25 @@ jobs:
           grep -q 'name: default-deny-all' rendered.yaml
           ! grep -q 'automountServiceAccountToken: true' rendered.yaml
 
+  alert-rules:
+    name: Alert rules (promtool unit tests, Alertmanager config)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: promtool check and test
+        run: |
+          set -euo pipefail
+          img=$(grep -oE 'prom/prometheus:[^ ]+' docker-compose.yml)
+          docker run --rm -v "$PWD/observability/prometheus:/w:ro" -w /w --entrypoint promtool "$img" check rules rules.yml
+          docker run --rm -v "$PWD/observability/prometheus:/w:ro" -w /w --entrypoint promtool "$img" test rules rules_test.yml
+      - name: amtool check-config
+        run: |
+          img=$(grep -oE 'prom/alertmanager:[^ ]+' docker-compose.yml)
+          docker run --rm -v "$PWD/observability/alertmanager:/w:ro" --entrypoint amtool "$img" check-config /w/alertmanager.yml
+
   pii-redteam:
     name: PII red team against the real gateway (no model)
     runs-on: ubuntu-24.04

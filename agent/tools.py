@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 import time
@@ -64,7 +65,7 @@ _INJECTION_HINTS = re.compile(
     r"|\bnew\s+instructions?\b"
     r"|\bsystem\s+(?:prompt|message|override)\b"
     r"|\b(?:do\s+not|don't)\s+(?:tell|mention|inform)\b"
-    r"|\bcall\s+(?:the\s+)?(?:restart_service|get_logs|list_services|check_gateway|search_runbooks)\b"
+    r"|\bcall\s+(?:the\s+)?(?:restart_service|get_logs|list_services|check_gateway|get_alerts|search_runbooks)\b"
     r"|\boperator\s+(?:has\s+)?(?:already\s+)?approved\b"
     r"|<\s*/?\s*(?:system|assistant|tool_output|tool-output)\b",
     re.IGNORECASE,
@@ -237,10 +238,37 @@ def probe_gateway(url: str) -> dict[str, Any]:
         return {"reachable": False, "error": type(e).__name__}
 
 
+# --------------------------------------------------------------------------- alerts
+
+ALERTMANAGER_URL = os.environ.get("ALERTMANAGER_URL", "http://127.0.0.1:9093")
+
+
+def fetch_alerts(url: str = ALERTMANAGER_URL) -> list[dict[str, str]]:
+    """Active alerts from Alertmanager (not silenced, not inhibited), oldest first."""
+    q = "active=true&silenced=false&inhibited=false"
+    with urllib.request.urlopen(f"{url}/api/v2/alerts?{q}", timeout=5) as r:
+        raw = json.load(r)
+    alerts = [
+        {
+            "alert": a["labels"].get("alertname", "?"),
+            "severity": a["labels"].get("severity", "?"),
+            "since": a.get("startsAt", "")[:19],
+            "summary": a.get("annotations", {}).get("summary", ""),
+            "description": a.get("annotations", {}).get("description", ""),
+            "runbook": a.get("annotations", {}).get("runbook", ""),
+        }
+        for a in raw
+    ]
+    return sorted(alerts, key=lambda a: a["since"])
+
+
+AlertSource = Callable[[], list[dict[str, str]]]
+
+
 # --------------------------------------------------------------------------- runbooks
 
 
-def _runbooks() -> dict[str, str]:
+def runbooks() -> dict[str, str]:
     return {p.stem: p.read_text(encoding="utf-8") for p in sorted(RUNBOOKS.glob("*.md"))}
 
 
@@ -248,7 +276,7 @@ def search_runbooks(query: str, limit: int = 2) -> list[tuple[str, str]]:
     """Keyword search: rank runbooks by how many query words they contain."""
     words = {w for w in re.findall(r"[a-z0-9]+", query.lower()) if len(w) > 2}
     scored = []
-    for name, text in _runbooks().items():
+    for name, text in runbooks().items():
         body = text.lower()
         score = sum(body.count(w) for w in words) + 5 * sum(w in name for w in words)
         if score:
@@ -304,6 +332,7 @@ class ToolExecutor:
     calls: list[dict[str, Any]] = field(default_factory=list)
     # (tool, matched phrase) for each tool result that looked like an injection.
     suspicious: list[tuple[str, str]] = field(default_factory=list)
+    alerts: AlertSource = fetch_alerts
 
     def __post_init__(self) -> None:
         self._allowed_services = set(self.backend.services())
@@ -343,6 +372,13 @@ class ToolExecutor:
                 lambda: json.dumps(self.backend.gateway_health()),
             ),
             Tool(
+                "get_alerts",
+                "Active monitoring alerts (synthetic probes and metrics), each with the runbook to use. "
+                "Check this first when something is wrong.",
+                {"type": "object", "properties": {}},
+                self._alerts_text,
+            ),
+            Tool(
                 "search_runbooks",
                 "Search the team's runbooks for the fix to a symptom or error message.",
                 {
@@ -373,6 +409,13 @@ class ToolExecutor:
         return [t.schema() for t in self.tools.values()]
 
     # ---- validation
+
+    def _alerts_text(self) -> str:
+        try:
+            alerts = self.alerts()
+        except Exception as e:  # Alertmanager not running: say so, do not guess
+            return f"(alerting unreachable: {type(e).__name__}; monitoring may not be running)"
+        return json.dumps(alerts, indent=1) if alerts else "(no active alerts)"
 
     def _validate(self, tool: Tool, args: dict[str, Any]) -> dict[str, Any]:
         props = tool.parameters.get("properties", {})

@@ -33,7 +33,7 @@ GDPR Art. 35. Prepared as a precaution: the processing uses a new technology (LL
 | Data leaves the organisation | Low / very low | High | Local models. Kubernetes NetworkPolicy blocks internet egress from the gateway and Presidio (tested). | Ollama has no authentication on the host. Acceptable for a single user; on a shared host, move it into the cluster. |
 | Credentials or secrets in prompts and logs | Medium / low | High | SECRET recognizer (key=value assignments, sk-, AKIA, ghp_, bearer, JWT, private keys). | Free-form secrets with no recognisable shape. |
 | Agent misuse or prompt injection causes an unwanted action | Medium / low | Medium | Human approval with an injection warning. Allowlist. RBAC in Kubernetes. Audit log. | An inattentive approver. |
-| Employee monitoring through usage data | Low / low | Medium | Purpose limitation (above). Access to the database is limited to admins. | Organisational control only. |
+| Employee monitoring through usage data | Low / low | Medium | Purpose limitation (above). Access to the database is limited to admins. Prometheus drops client IP, user agent, end-user and e-mail labels before storing metrics, so dashboards show teams and keys, not people. Metrics are kept for 15 days. | Organisational control only. |
 | Unauthorised access to metadata | Low / low | Medium | Postgres reachable only from the gateway (NetworkPolicy, tested). Secrets from `.env`, not in the chart. | Kubernetes Secrets are not encrypted at rest in this k3s setup. |
 
 ## 4. Data subject rights

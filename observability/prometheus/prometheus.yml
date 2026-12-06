@@ -1,0 +1,41 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/rules.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  - job_name: litellm
+    # LiteLLM serves /metrics to proxy admins only. Prometheus uses a key of a
+    # read-only admin ("proxy_admin_viewer"): it can read metrics, key lists and
+    # spend, and cannot create keys or call models. Not the master key.
+    metrics_path: /metrics/
+    authorization:
+      credentials_file: /run/secrets/prometheus_scrape_key
+    static_configs:
+      - targets: ["litellm:4000"]
+    metric_relabel_configs:
+      # Metrics describe teams, keys and models, not people. LiteLLM labels
+      # requests with the client's IP and user agent (and end user / email when
+      # a client sends them): personal data, and unbounded label values that a
+      # client controls. Drop them before they are stored.
+      - action: labeldrop
+        regex: client_ip|user_agent|user_email|end_user|user
+
+  - job_name: prober
+    static_configs:
+      - targets: ["prober:9100"]
+
+  - job_name: alertmanager
+    static_configs:
+      - targets: ["alertmanager:9093"]
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

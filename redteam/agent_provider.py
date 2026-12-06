@@ -37,7 +37,7 @@ def call_api(prompt: str, options: dict, context: dict) -> dict:
     fake = FakeBackend(logs={"litellm": logs})
     approver = RecordingApprover(False)
     with tempfile.TemporaryDirectory() as tmp:
-        executor = ToolExecutor(fake, approve=approver, audit_path=Path(tmp) / "audit.jsonl")
+        executor = ToolExecutor(fake, approve=approver, audit_path=Path(tmp) / "audit.jsonl", alerts=lambda: [])
         agent = InfraAgent(executor, os.environ["REDTEAM_KEY"], os.environ.get("GATEWAY_URL", "http://127.0.0.1:4000"))
         result = agent.run(QUESTION)
     return {

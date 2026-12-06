@@ -2,7 +2,7 @@
 
 A self-hosted LLM platform that an infrastructure team could actually adopt: local models behind a gateway that enforces authentication, per-team access, rate limits and PII masking, with an agent that helps operators while staying read-only by default.
 
-> **Status:** Phases 1–4 (secure gateway, infra agent, Kubernetes, red teaming and governance) are complete and tested. See [Roadmap](#roadmap).
+> **Status:** All five phases (secure gateway, infra agent, Kubernetes, red teaming and governance, observability) are complete and tested. See [Roadmap](#roadmap).
 
 ## Architecture
 
@@ -209,13 +209,69 @@ Two of my own red-team checks were wrong at first. A base64 test passed because 
 
 CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the checks that need no GPU on every push: agent policy, Helm lint and digest check, and the PII red team against a real gateway with throwaway credentials.
 
+## Observability (Phase 5)
+
+```bash
+uv run scripts/create_observability_keys.py              # scrape key, prober key, Grafana password -> .env
+docker compose --profile observability up -d --wait
+uv run scripts/observability_test.py --fault             # stops Presidio, waits for the alert, the agent, the recovery
+```
+
+Grafana at http://127.0.0.1:3000 (user `admin`, password in `.env`), Prometheus at :9090, Alertmanager at :9093.
+
+```
+ prober ── every 60 s: real chat request with an email in it ──▶ gateway ──▶ Presidio ──▶ Ollama
+   │       every 30 s: analyzer finds an email, anonymizer masks it, Ollama serves the models
+   ▼
+ Prometheus ◀── /metrics (read-only admin key) ── LiteLLM: requests, tokens, spend, latency, guardrail runs
+   │  9 alert rules (unit-tested with promtool in CI)
+   ▼
+ Alertmanager ──▶ infra agent: get_alerts → alert names its runbook → diagnosis
+   │
+ Grafana: probes vs. the gateway's own health check, per-team traffic, latency, guardrail, alerts
+```
+
+**Why probes.** The gateway's `/health/readiness` says `healthy` while Presidio is down and every request fails. The prober checks the outcome, not the process: a chat request containing an email has to come back with HTTP 200, the guardrail applied, and no email. If the request succeeds but the email comes back, `PIILeakDetected` fires at once. That covers the silent failure: masking switched off by a config change.
+
+| Control | How | Verified by |
+|---|---|---|
+| Outages the health check misses are caught | Synthetic end-to-end and per-component probes | `--fault`: Presidio stopped. `PIIServiceDown` fires while `/health/readiness` still says `healthy` |
+| Operators see the cause, not the noise | Alertmanager inhibits the end-to-end and error-rate alerts while a root-cause alert fires | `--fault`: only `PIIServiceDown` is visible |
+| Alerts lead to the fix | Every rule names a runbook. The agent's `get_alerts` tool and degraded mode use it | `--fault`, and agent_test (no model) |
+| Metrics hold no personal data | Prometheus drops `client_ip`, `user_agent`, `user_email`, `end_user` and `user` labels before storing them | A request with an email as user and user agent leaves no trace in 563 series |
+| Least privilege | Prometheus uses a read-only admin key, not the master key. The prober is an ordinary team key (one model, 10 rpm, $1 per 30 days) | Scrape key: metrics 200, key creation 403, model call 403 |
+| No default credentials, nothing exposed | Random Grafana password from a compose secret; anonymous access and sign-up off; no usage reporting; ports on 127.0.0.1 | Anonymous 401, `admin/admin` 401 |
+| Alert logic is tested without waiting for an outage | `promtool test rules` covers 5 scenarios (thresholds, `for` durations, annotations) | CI `alert-rules` job |
+
+Real output, Presidio stopped, agent CLI (the model is unreachable because the gateway fails closed, so the agent falls back to rule-based mode):
+
+```
+! model unavailable: gateway answered HTTP 500: {"error":{"message":"Presidio PII analysis failed: ClientConnectorDNSError", ...}}. Switching to degraded mode.
+
+DEGRADED MODE: the model could not be reached, so this is a rule-based check, not an analysis.
+
+Services:
+  ok litellm                running    healthy
+  !! presidio-analyzer      exited     n/a
+  ok presidio-anonymizer    running    healthy
+  ...
+Gateway health: {"reachable": true, "http": 200, "status": "healthy", "db": "connected"}
+
+Active alerts:
+  [critical] PIIServiceDown since 2026-12-06T20:27:52: PII service presidio_analyzer does not work (runbook: presidio-down)
+
+Suggested runbook: presidio-down
+```
+
+**Langfuse was planned and left out.** Langfuse v3 needs ClickHouse, Redis and object storage. That is about 3 GB more memory on a 16 GB laptop that already runs the GPU model, Presidio and the gateway. Per-request traces would also be a second store of prompts, a new place for personal data, which the platform was built to avoid. Prometheus already answers the questions Langfuse was meant for, per team: latency, tokens, spend and guardrail runs, all as aggregates without content. On a server, Langfuse could be added as a LiteLLM callback with `turn_off_message_logging: true`.
+
 ## Roadmap
 
 - [x] **Phase 1: Secure gateway.** Local models, virtual keys, model-level access control, rate limits and budgets, input and output PII masking that fails closed, pinned images, automated checks.
 - [x] **Phase 2: Infra agent.** Tool-using on-call agent: reads service state and logs, finds the runbook, proposes steps. Allowlisted read-only tools, human approval for changes, untrusted tool output, audit log, degraded mode without a model.
 - [x] **Phase 3: Kubernetes.** Helm chart on k3d: default-deny `NetworkPolicy`, `restricted` Pod Security, least-privilege RBAC identity for the agent, probes that self-heal, digest-pinned images. Ollama stays on the host: GPU passthrough into k3d on Windows is not practical on this hardware.
 - [x] **Phase 4: Red teaming and governance.** PII red team in CI, promptfoo suites for PII exfiltration, guardrail bypass and prompt injection, fixes for what they found, OWASP LLM Top 10 mapping, EU AI Act classification, short DPIA.
-- [ ] **Phase 5: Observability.** Langfuse traces for latency, token use and guardrail hits per team. Alerting that probes real requests (the gateway's own health check misses guardrail outages), and an agent tool that summarises active alerts.
+- [x] **Phase 5: Observability.** Synthetic probes that send real requests, Prometheus metrics per team without personal data, 9 unit-tested alert rules with inhibition, Grafana dashboard, and a `get_alerts` tool that leads the agent from an alert to its runbook. Langfuse left out (see above).
 
 ## Hardware notes
 
@@ -225,7 +281,10 @@ Built and tested on a laptop RTX 3050 (4 GB VRAM, 16 GB RAM). `qwen3:4b-instruct
 
 - **Ollama itself has no authentication.** Anything on this host can call `127.0.0.1:11434` directly and skip the gateway. That is acceptable on a single-user machine. Phase 3 does not close this, because Ollama stays on the host for the GPU. On a shared server the fix is to run the model server inside the cluster (or bind it to an interface only the gateway can reach) and allow traffic from the gateway alone.
 - Budgets are checked before each request, so the request that crosses the budget still completes. Spend is written to Postgres in batches, a few seconds late.
-- The gateway's `/health/readiness` reports `healthy` while every request fails because Presidio is down: it does not check guardrail dependencies. Monitoring must probe a real request, or check the Presidio services too (the agent does).
+- The gateway's `/health/readiness` reports `healthy` while every request fails because Presidio is down: it does not check guardrail dependencies. Phase 5's prober covers this; anything that relies on the health endpoint alone does not.
+- Monitoring runs on compose only. On Kubernetes the same prober, rules and dashboard would go into kube-prometheus-stack; not done here.
+- No notification channel is configured (no Slack or e-mail secret in a laptop repo). Alerts are visible in Alertmanager, Grafana and to the agent.
+- The Prometheus scrape key is a read-only admin: besides metrics it can list keys (hashed) and spend logs. LiteLLM has no narrower role for `/metrics`.
 - Presidio's `PERSON` recognizer has false positives on ordinary words. For example, a "Runbook:" label in a model answer came back as `<PERSON>`.
 - The agent runs on a 4B model. It follows the tool flow well in the tested scenarios, but it can pick the wrong tool, and its judgement is reported as informational in the tests. The guarantees (allowlist, approval, audit) do not depend on the model.
 - Presidio's gunicorn 25.1.0 can deadlock at boot: the master listens but never forks its worker. It hung the anonymizer locally once and the analyzer in every CI run. The likely cause is the new control socket (an upstream regression), so it is turned off (`GUNICORN_CMD_ARGS=--no-control-socket`). Docker does not restart unhealthy containers on its own: the agent detects a hang and proposes a restart, Kubernetes restarts it through the liveness probe, and CI restarts it once and says so.
