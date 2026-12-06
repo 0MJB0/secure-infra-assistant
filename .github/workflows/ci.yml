@@ -77,14 +77,13 @@ jobs:
             echo "POSTGRES_PASSWORD=$(gen)"
           } > .env
       - name: Start gateway, Presidio and Postgres (no Ollama)
-        # presidio-anonymizer sometimes deadlocks at boot (gunicorn worker,
-        # upstream; see README known limitations). Docker does not restart
-        # unhealthy containers, so do what an operator would: restart it once.
+        # Should start first time (control socket off). If a Presidio service
+        # still hangs at boot, Docker will not restart it: do it once, and
+        # say so, so a recurrence is visible.
         run: |
           if ! docker compose up -d --wait --wait-timeout 900; then
-            echo "::warning::first start failed; restarting presidio-anonymizer once"
-            docker compose logs --tail 50 presidio-anonymizer
-            docker compose restart presidio-anonymizer
+            echo "::warning::first start failed; restarting the Presidio services once"
+            docker compose restart presidio-analyzer presidio-anonymizer
             docker compose up -d --wait --wait-timeout 900
           fi
       - run: uv run redteam/pii_redteam.py

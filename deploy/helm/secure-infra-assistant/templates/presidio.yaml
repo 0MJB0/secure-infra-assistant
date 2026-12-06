@@ -30,6 +30,10 @@ spec:
           image: {{ index $.Values.images $key }}
           {{- include "sia.containerSecurity" $ | nindent 10 }}
             runAsUser: 1001
+          env:
+            # gunicorn 25.1.0 can deadlock before forking its worker when the
+            # control socket is on (upstream regression). Unused here anyway.
+            - {name: GUNICORN_CMD_ARGS, value: "--no-control-socket"}
           ports:
             - {name: http, containerPort: 3000}
           readinessProbe:

@@ -25,6 +25,11 @@ services:
   # otherwise requests with personal data hang instead of being masked.
   presidio-analyzer:
     image: mcr.microsoft.com/presidio-analyzer:latest@sha256:286e3fa7f3a7426e775e8564fe1870f1ba8f999d3ab8bbb8cc46a44355d9d6e9
+    environment: &presidio-env
+      # gunicorn 25.1.0 can deadlock before forking its worker when the
+      # control socket is on (upstream regression, seen in CI: "Listening"
+      # but never "Booting worker"). The socket is unused here anyway.
+      GUNICORN_CMD_ARGS: --no-control-socket
     healthcheck: &presidio-health
       test: ["CMD-SHELL", "curl -fs -m 2 http://localhost:3000/health || exit 1"]
       interval: 5s
@@ -37,6 +42,7 @@ services:
 
   presidio-anonymizer:
     image: mcr.microsoft.com/presidio-anonymizer:latest@sha256:a10a12a2a613d13cf29d3ad3641e3258444dd8c90403dd644a0a114c472c2483
+    environment: *presidio-env
     healthcheck: *presidio-health
     restart: unless-stopped
 
