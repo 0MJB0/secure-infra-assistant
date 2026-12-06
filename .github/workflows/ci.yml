@@ -90,10 +90,18 @@ jobs:
       - run: uv run redteam/pii_redteam.py
       - name: Gateway logs on failure
         if: failure()
+        # Also as annotations: those are readable through the public API,
+        # job logs are not.
         run: |
           docker compose ps -a
-          for c in $(docker compose ps -aq); do docker inspect "$c" --format '{{.Name}} health: {{json .State.Health.Log}}' | cut -c1-1500; done
           docker compose logs --tail 200
+          enc() { sed 's/%/%25/g; s/\r//g' | cut -c1-240 | awk 'BEGIN{ORS="%0A"} {print}'; }
+          for s in presidio-anonymizer presidio-analyzer litellm; do
+            c=$(docker compose ps -aq "$s")
+            [ -n "$c" ] || continue
+            echo "::warning title=$s logs::$(docker logs --tail 30 "$c" 2>&1 | enc)"
+            echo "::warning title=$s health::$(docker inspect "$c" --format '{{.State.Status}} {{json .State.Health}}' | cut -c1-2000 | enc)"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
